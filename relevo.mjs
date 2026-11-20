@@ -38,4 +38,32 @@ async function leer(u) {
 
 const items = [];
 for (const lista of RSS) {
-  try { for (const it of enlaces(await leer(lista))
+  try { for (const it of enlaces(await leer(lista))) if (!items.some((x) => x.url === it.url)) items.push(it); }
+  catch (e) { console.warn("Lista no disponible:", String(e.message || e)); }
+}
+console.log("Documentos en las listas:", items.length);
+if (!items.length) { console.error("No se pudo leer ninguna lista del SMN."); process.exit(1); }
+items.sort((a, b) => b.p - a.p);   // orden estable: a igual puntaje se mantiene el de la lista
+console.log("Con prioridad (graves o costeras):", items.filter((x) => x.p >= 40).length);
+
+/* Se envía por tandas: la primera lleva lo prioritario, así llega aunque después se corte la lectura. */
+async function enviar(docs) {
+  const cuerpo = JSON.stringify({ docs });
+  const firma = createHmac("sha256", SECRET).update(cuerpo).digest("hex");
+  const r = await fetch(WORKER + "/api/interno/cap-relevo", { method: "POST", headers: { "Content-Type": "application/json", "X-Firma": firma }, body: cuerpo });
+  console.log("Respuesta del worker:", r.status, "(" + docs.length + " docs)", (await r.text()).slice(0, 120));
+  return r.ok;
+}
+let tanda = [], leidos = 0, fallos = 0, enviados = 0, ok = true, corte = false;
+for (const it of items.slice(0, 120)) {
+  try { tanda.push({ url: it.url, xml: await leer(it.url) }); leidos++; }
+  catch (e) { fallos++; console.warn(String(e.message || e)); if (/^429/.test(String(e.message))) corte = true; }
+  if (tanda.length >= (enviados === 0 ? 20 : 40) || (corte && tanda.length)) {
+    ok = (await enviar(tanda)) && ok; enviados += tanda.length; tanda = [];
+  }
+  if (corte) break;
+  await pausa(300);
+}
+if (tanda.length) { ok = (await enviar(tanda)) && ok; enviados += tanda.length; }
+console.log("Leídos:", leidos, "· con error:", fallos, "· enviados:", enviados, corte ? "· corte por límite del SMN" : "");
+if (!enviados || !ok) process.exit(1);
