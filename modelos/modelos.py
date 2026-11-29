@@ -95,33 +95,45 @@ def corrida_disponible():
 
 # ---------------------------------------------------------------- índice y descarga parcial
 def leer_idx(texto):
-    """Líneas tipo '12:345678:d=2026112812:UGRD:10 m above ground:3 hour fcst:' -> [(inicio, fin, var, nivel)]"""
+    """Líneas tipo '12:345678:d=2026112812:UGRD:10 m above ground:3 hour fcst:' -> [(inicio, fin, var, nivel, plazo)]"""
     filas = []
     for ln in texto.splitlines():
         p = ln.split(":")
         if len(p) < 5 or not p[1].isdigit():
             continue
-        filas.append([int(p[1]), None, p[3], p[4]])
+        filas.append([int(p[1]), None, p[3], p[4], p[5] if len(p) > 5 else ""])
     for i in range(len(filas) - 1):
         filas[i][1] = filas[i + 1][0] - 1
     return filas
 
 
+# NOAA publica la lluvia (y a veces la nubosidad) como promedio de un período: "0-6 hour ave", "6-7 hour ave"...
+# Para la lluvia se toma ese promedio y después se calcula la de cada hora; para el resto se prefiere el dato del momento.
+PROMEDIO_PREFERIDO = {"lluvia"}
+RE_VENTANA = re.compile(r"^(\d+)-(\d+) hour ave")
+
+
 def bajar_campos(url, pedidos):
-    """Devuelve {clave: bytes del mensaje GRIB} solo para las variables pedidas (la primera que coincida)."""
+    """Devuelve ({clave: bytes del mensaje GRIB}, {clave: (desde, hasta) si el dato es un promedio de ese período})."""
     t = pedir(url + ".idx")
     if not t:
-        return {}
+        return {}, {}
     filas = leer_idx(t.decode("utf-8", "replace"))
-    out = {}
+    out, ventanas = {}, {}
     for var, nivel, clave in pedidos:
-        f = next((x for x in filas if x[2] == var and x[3] == nivel), None)
-        if not f:
+        cands = [x for x in filas if x[2] == var and x[3] == nivel]
+        if not cands:
             continue
+        prom = [x for x in cands if RE_VENTANA.match(x[4])]
+        inst = [x for x in cands if not RE_VENTANA.match(x[4])]
+        f = (prom or inst)[0] if clave in PROMEDIO_PREFERIDO else (inst or prom)[0]
         b = pedir(url, rango=(f[0], f[1]))
         if b:
             out[clave] = b
-    return out
+            m = RE_VENTANA.match(f[4])
+            if m:
+                ventanas[clave] = (int(m.group(1)), int(m.group(2)))
+    return out, ventanas
 
 
 # ---------------------------------------------------------------- lectura de la grilla
@@ -225,8 +237,8 @@ def r1(x, d=1):
 
 
 def procesar_paso(fecha, ciclo, fh, puntos, con_olas):
-    atm = bajar_campos(url_atm(fecha, ciclo, fh), ATM)
-    ola = bajar_campos(url_ola(fecha, ciclo, fh), OLA) if con_olas else {}
+    atm, ventanas = bajar_campos(url_atm(fecha, ciclo, fh), ATM)
+    ola = bajar_campos(url_ola(fecha, ciclo, fh), OLA)[0] if con_olas else {}
     g = {k: Grilla(b) for k, b in atm.items()}
     go = {k: Grilla(b) for k, b in ola.items()}
     filas = []
@@ -241,7 +253,8 @@ def procesar_paso(fecha, ciclo, fh, puntos, con_olas):
             "viento": r1(vel, 0), "dir": r1(dire, 0), "racha": r1(val("racha") * 3.6 if val("racha") is not None else None, 0),
             "temp": r1(t - 273.15 if t is not None else None), "hr": r1(val("hr"), 0),
             "presion": r1(val("presion") / 100.0 if val("presion") is not None else None),
-            "nubes": r1(val("nubes"), 0), "lluvia": r1(val("lluvia") * 3600.0 if val("lluvia") is not None else None, 1),
+            # sin redondear: si vienen como promedio de un período, se desarman después (ver por_hora)
+            "nubes": val("nubes"), "lluvia": val("lluvia") * 3600.0 if val("lluvia") is not None else None,
             "visib": r1(val("visib") / 1000.0 if val("visib") is not None else None, 1),
         }
         if p.get("mar") and go:
@@ -250,7 +263,24 @@ def procesar_paso(fecha, ciclo, fh, puntos, con_olas):
                 x = go[clave].valor(mla, mlo) if clave in go else None
                 fila["o_" + clave] = r1(x, 2 if clave.endswith("h") or clave == "hs" else 0 if "dir" in clave else 1)
         filas.append(fila)
-    return fh, filas, sorted(atm.keys()), sorted(ola.keys())
+    return fh, filas, sorted(atm.keys()), sorted(ola.keys()), ventanas
+
+
+def por_hora(horas, valores, ventanas):
+    """Pasa de "promedio desde el inicio del período" al valor del tramo entre un plazo y el anterior.
+    Si el plazo anterior está en el mismo período (mismo inicio), se descuenta lo que ya estaba promediado:
+    v = (prom_actual * (h - a) - prom_anterior * (h_ant - a)) / (h - h_ant)."""
+    out, ant = [], None
+    for h, v in zip(horas, valores):
+        w = ventanas.get(h)
+        r = v
+        if v is not None and w and w[1] == h and ant is not None:
+            ha, va, wa = ant
+            if wa and wa[0] == w[0] and ha > w[0] and va is not None and h > ha:
+                r = (v * (h - w[0]) - va * (ha - w[0])) / (h - ha)
+        out.append(r)
+        ant = (h, v, w)
+    return out
 
 
 def main():
@@ -267,13 +297,14 @@ def main():
     con_olas = bool(pedir(url_ola(fecha, ciclo, 0) + ".idx", cabeza=True))
     log("Olas (GFS-Wave):", "sí" if con_olas else "no disponible en esta corrida")
 
-    res, faltan, vars_atm, vars_ola = {}, [], set(), set()
+    res, faltan, vars_atm, vars_ola, vent = {}, [], set(), set(), {}
     with cf.ThreadPoolExecutor(max_workers=6) as pool:
         futs = [pool.submit(procesar_paso, fecha, ciclo, fh, puntos, con_olas) for fh in HORAS]
         for f in cf.as_completed(futs):
             try:
-                fh, filas, va, vo = f.result()
+                fh, filas, va, vo, vv = f.result()
                 res[fh] = filas
+                vent[fh] = vv
                 vars_atm.update(va); vars_ola.update(vo)
                 if "u" not in va:
                     faltan.append(fh)
@@ -281,6 +312,8 @@ def main():
                 log("Error en un plazo:", e)
     log("Plazos leídos:", len(res), "de", len(HORAS), "· sin viento:", sorted(faltan)[:10])
     log("Variables atmósfera:", sorted(vars_atm)); log("Variables olas:", sorted(vars_ola))
+    ej = vent.get(7) or vent.get(min(vent)) if vent else {}
+    log("Datos promediados por período (ej. plazo 7):", ej or "ninguno")
     if len(res) < len(HORAS) * 0.8:
         log("Faltan demasiados plazos: no se manda nada.")
         sys.exit(1)
@@ -293,6 +326,11 @@ def main():
         claves = list(res[horas_ok[0]][k].keys())
         for cl in claves:
             serie[cl] = [res[fh][k].get(cl) for fh in horas_ok]
+        for cl, lim in (("lluvia", None), ("nubes", 100.0)):
+            if cl in serie:
+                v = por_hora(horas_ok, serie[cl], {fh: vent.get(fh, {}).get(cl) for fh in horas_ok})
+                v = [None if x is None else max(0.0, x if lim is None else min(lim, x)) for x in v]
+                serie[cl] = [r1(x, 1 if cl == "lluvia" else 0) for x in v]
         if not any(x is not None for x in serie.get("viento", [])):
             continue
         salida.append({"id": p["id"], "nombre": p["nombre"], "lat": p["lat"], "lon": p["lon"], "tipo": p["tipo"],
