@@ -8,6 +8,9 @@ publicados en Amazon) para los puntos de la app y se los manda firmados al worke
 - Puntos: las localidades costeras (puntos.json, con hacia dónde mira la costa) + las estaciones de
   aeropuerto de Argentina que publican METAR (se leen en el momento, así las coordenadas son las oficiales).
 - Sin claves en el código: RELEVO_SECRET y WORKER_URL las carga GitHub (las mismas del relevo del SMN).
+- Mapa del tiempo de la app: además arma una grilla regular de 0,2° (viento, ráfagas y temperatura) para las horas
+  que van de 2 h antes a 30 h después de ahora y la sube al worker (/api/interno/grilla), una hora por envío.
+  Es la misma grilla que arma el repositorio del WRF: la app usa el WRF donde lo hay y el GFS en el resto.
 """
 import concurrent.futures as cf
 import datetime as dt
@@ -36,6 +39,11 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 HORAS = list(range(0, 49)) + list(range(51, 121, 3))            # cada hora hasta 48 h, después cada 3 h hasta 5 días
 ULTIMA = HORAS[-1]
 UA = {"User-Agent": "PescaMDP-modelos/1.0 (+https://pescamardelplata.app)"}
+# Grilla del mapa (la misma que el repositorio del WRF): de norte a sur y de oeste a este.
+G_N, G_S, G_O, G_E, G_D = -19.0, -57.0, -76.0, -46.0, 0.2
+G_NJ = int(round((G_N - G_S) / G_D)) + 1
+G_NI = int(round((G_E - G_O) / G_D)) + 1
+GRILLA_ANTES, GRILLA_DESPUES = 2, 30
 
 # (variable, nivel en el .idx, clave de salida)
 ATM = [
@@ -155,6 +163,18 @@ class Grilla:
         v[v > 1e19] = np.nan
         self.v = v.reshape(self.nj, self.ni)
 
+    def region(self, lats, lons):
+        """Bilineal sobre toda la grilla del mapa de una sola vez (lats y lons: vectores)."""
+        LA, LO = np.meshgrid(lats, lons, indexing="ij")
+        fi = ((LO - self.lon0) % 360.0) / self.di
+        fj = ((LA - self.lat0) / self.dj) * (1 if self.jpos else -1)
+        i0 = np.floor(fi).astype(np.int64); j0 = np.floor(fj).astype(np.int64)
+        ti = fi - i0; tj = fj - j0
+        j0 = np.clip(j0, 0, self.nj - 2)
+        a = self.v[j0, i0 % self.ni]; b = self.v[j0, (i0 + 1) % self.ni]
+        c = self.v[j0 + 1, i0 % self.ni]; d = self.v[j0 + 1, (i0 + 1) % self.ni]
+        return a * (1 - ti) * (1 - tj) + b * ti * (1 - tj) + c * (1 - ti) * tj + d * ti * tj
+
     def _ij(self, lat, lon):
         fi = ((lon - self.lon0) % 360.0) / self.di
         fj = ((lat - self.lat0) / self.dj) * (1 if self.jpos else -1)
@@ -236,10 +256,37 @@ def r1(x, d=1):
     return None if x is None or (isinstance(x, float) and math.isnan(x)) else round(x, d)
 
 
-def procesar_paso(fecha, ciclo, fh, puntos, con_olas):
+G_LATS = np.array([G_N - j * G_D for j in range(G_NJ)])
+G_LONS = np.array([G_O + i * G_D for i in range(G_NI)])
+
+
+def enteros(a, fac=10.0):
+    return [None if not np.isfinite(x) else int(round(float(x) * fac)) for x in np.asarray(a).ravel()]
+
+
+def grilla_mapa(g):
+    """Viento (u, v en m/s), ráfagas (m/s) y temperatura (°C) en la grilla del mapa."""
+    out = {}
+    if "u" in g and "v" in g:
+        out["u"] = enteros(g["u"].region(G_LATS, G_LONS))
+        out["v"] = enteros(g["v"].region(G_LATS, G_LONS))
+    if "racha" in g:
+        out["g"] = enteros(np.clip(g["racha"].region(G_LATS, G_LONS), 0, 90))
+    if "temp" in g:
+        out["t"] = enteros(g["temp"].region(G_LATS, G_LONS) - 273.15)
+    return out
+
+
+def procesar_paso(fecha, ciclo, fh, puntos, con_olas, con_grilla=False):
     atm, ventanas = bajar_campos(url_atm(fecha, ciclo, fh), ATM)
     ola = bajar_campos(url_ola(fecha, ciclo, fh), OLA)[0] if con_olas else {}
     g = {k: Grilla(b) for k, b in atm.items()}
+    mapa = None
+    if con_grilla:
+        try:
+            mapa = grilla_mapa(g)
+        except Exception as e:
+            log("No se pudo armar la grilla del plazo", fh, e)
     go = {k: Grilla(b) for k, b in ola.items()}
     filas = []
     for p in puntos:
@@ -263,7 +310,7 @@ def procesar_paso(fecha, ciclo, fh, puntos, con_olas):
                 x = go[clave].valor(mla, mlo) if clave in go else None
                 fila["o_" + clave] = r1(x, 2 if clave.endswith("h") or clave == "hs" else 0 if "dir" in clave else 1)
         filas.append(fila)
-    return fh, filas, sorted(atm.keys()), sorted(ola.keys()), ventanas
+    return fh, filas, sorted(atm.keys()), sorted(ola.keys()), ventanas, mapa
 
 
 def por_hora(horas, valores, ventanas):
@@ -298,11 +345,16 @@ def main():
     log("Olas (GFS-Wave):", "sí" if con_olas else "no disponible en esta corrida")
 
     res, faltan, vars_atm, vars_ola, vent = {}, [], set(), set(), {}
+    ahora = dt.datetime.now(dt.timezone.utc)
+    en_mapa = lambda fh: ahora - dt.timedelta(hours=GRILLA_ANTES) <= c + dt.timedelta(hours=fh) <= ahora + dt.timedelta(hours=GRILLA_DESPUES)
+    mapas = {}
     with cf.ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(procesar_paso, fecha, ciclo, fh, puntos, con_olas) for fh in HORAS]
+        futs = [pool.submit(procesar_paso, fecha, ciclo, fh, puntos, con_olas, en_mapa(fh)) for fh in HORAS]
         for f in cf.as_completed(futs):
             try:
-                fh, filas, va, vo, vv = f.result()
+                fh, filas, va, vo, vv, mp = f.result()
+                if mp:
+                    mapas[(c + dt.timedelta(hours=fh)).strftime("%Y-%m-%dT%H")] = mp
                 res[fh] = filas
                 vent[fh] = vv
                 vars_atm.update(va); vars_ola.update(vo)
@@ -342,6 +394,7 @@ def main():
         with open(SALIDA_PRUEBA, "w", encoding="utf-8") as f:
             json.dump({"modelo": "GFS", "corrida": corrida, "puntos": salida}, f, ensure_ascii=False)
         log("Guardado en", SALIDA_PRUEBA)
+        enviar_grillas(corrida, mapas)
         return
 
     ok = True
@@ -361,8 +414,40 @@ def main():
         except Exception as e:
             ok = False
             log("No se pudo enviar:", e)
+    try:
+        enviar_grillas(corrida, mapas)
+    except Exception as e:
+        log("No se pudieron mandar las grillas del mapa:", e)
     if not ok:
         sys.exit(1)
+
+
+def enviar_grillas(corrida, mapas):
+    enviadas, tam = 0, 0
+    for h in sorted(mapas):
+        if "u" not in mapas[h]:
+            continue
+        b = json.dumps({"modelo": "gfs", "corrida": corrida, "hora": h,
+                        "grilla": {"n": G_N, "o": G_O, "d": G_D, "ni": G_NI, "nj": G_NJ}, "vars": mapas[h]},
+                       separators=(",", ":")).encode("utf-8")
+        tam = len(b)
+        if SIN_ENVIO:
+            with open("grilla-gfs-%s.json" % h, "wb") as f:
+                f.write(b)
+            enviadas += 1
+            continue
+        firma = hmac.new(SECRET.encode("utf-8"), b, hashlib.sha256).hexdigest()
+        req = urllib.request.Request(WORKER + "/api/interno/grilla", data=b, method="POST",
+                                     headers={"Content-Type": "application/json", "X-Firma": firma, **UA})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                r.read()
+                enviadas += 1
+        except urllib.error.HTTPError as e:
+            log("Grilla %s: respuesta del worker %s %s" % (h, e.code, e.read()[:150]))
+        except Exception as e:
+            log("Grilla %s: no se pudo enviar (%s)" % (h, e))
+    log("Grillas del mapa enviadas: %d de %d (%.0f KB cada una aprox.)" % (enviadas, len(mapas), tam / 1024))
 
 
 if __name__ == "__main__":
