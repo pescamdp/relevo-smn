@@ -1,18 +1,25 @@
 name: Relevo SMN
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    # cada 10 minutos, corrido 3 minutos de la hora en punto (en punto GitHub está más cargado y demora o saltea corridas)
+    - cron: "3-59/10 * * * *"
+  # el worker de Cloudflare la dispara si nota que los rayos se atrasaron (respaldo de la programación de GitHub)
   workflow_dispatch: {}
+concurrency:
+  group: relevo
+  cancel-in-progress: false
 jobs:
   relevo:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 9
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
       - run: node relevo.mjs
+        # si el SMN no contesta, se corta a los 4 minutos y los rayos corren igual
+        timeout-minutes: 4
         env:
           RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
@@ -20,11 +27,15 @@ jobs:
         if: always()
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: rayos/requisitos.txt
       - run: pip install -r rayos/requisitos.txt
         if: always()
+        timeout-minutes: 2
         continue-on-error: true
       - run: python rayos/rayos.py
         if: always()
+        timeout-minutes: 4
         continue-on-error: true
         env:
           RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
