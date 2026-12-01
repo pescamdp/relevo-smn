@@ -10,6 +10,8 @@ Rayos para el mapa de Pesca Mar del Plata.
   de los minutos que faltan (como mucho 40 minutos), se queda con los destellos de buena calidad dentro de la
   zona del mapa, los agrupa por celda de 0,1° y por minuto, y se los manda firmados al worker
   (/api/interno/rayos). El worker guarda los últimos 40 minutos.
+- Si un archivo no se pudo bajar (NOAA lento o se acabó el tiempo), se manda solo hasta el minuto anterior a ese
+  archivo: la corrida siguiente vuelve a pedir desde ahí, así no quedan huecos sin rayos.
 - Sin claves en el código: RELEVO_SECRET y WORKER_URL las carga GitHub (las mismas del relevo del SMN).
 - Para probar sin mandar nada: RAYOS_SIN_ENVIO=1 (guarda el resultado en salida-rayos.json).
 """
@@ -33,17 +35,20 @@ LAT_N, LAT_S, LON_O, LON_E = -15.0, -58.0, -82.0, -38.0
 CELDA = 0.1                 # grados
 MAX_MIN = 40                # minutos hacia atrás como mucho
 DEMORA = 90                 # segundos: los archivos tardan un poco en aparecer en NOAA
+TIEMPO_MAX = 150            # segundos para bajar archivos; lo que falte lo pide la corrida siguiente
+REINTENTAR = "reintentar"
+_limite = [time.time() + TIEMPO_MAX]
 
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def pedir(url, cabeza=False, intentos=3):
+def pedir(url, cabeza=False, intentos=3, espera=20):
     for k in range(intentos):
         try:
             req = urllib.request.Request(url, headers=UA, method="HEAD" if cabeza else "GET")
-            with urllib.request.urlopen(req, timeout=40) as r:
+            with urllib.request.urlopen(req, timeout=espera) as r:
                 return r.read() if not cabeza else True
         except urllib.error.HTTPError as e:
             if e.code == 404:
@@ -125,11 +130,16 @@ def variable(f, nombre):
 
 
 def leer_archivo(clave):
-    """Devuelve (inicio, lat[], lon[]) de los destellos de buena calidad dentro de la zona."""
-    b = pedir(GLM_URL + "/" + clave)
+    """Devuelve (inicio, lat[], lon[]) de los destellos de buena calidad dentro de la zona;
+    REINTENTAR si no se pudo bajar (se vuelve a pedir en la corrida siguiente) o None si el archivo está roto."""
     t0 = inicio_archivo(clave)
-    if not b or t0 is None:
+    if t0 is None:
         return None
+    if time.time() > _limite[0]:
+        return REINTENTAR
+    b = pedir(GLM_URL + "/" + clave, intentos=2, espera=15)
+    if not b:
+        return REINTENTAR
     try:
         with h5py.File(io.BytesIO(b), "r") as f:
             la = variable(f, "flash_lat")
@@ -163,6 +173,7 @@ def main():
         log("Faltan RELEVO_SECRET o WORKER_URL")
         sys.exit(1)
     ahora = time.time()
+    _limite[0] = ahora + TIEMPO_MAX
     hasta = int((ahora - DEMORA) // 60 * 60)                   # minuto completo
     previo = ultimo_del_worker()
     desde = max(hasta - MAX_MIN * 60, previo if previo else hasta - 30 * 60)
@@ -183,9 +194,12 @@ def main():
         sys.exit(1 if not previo or hasta - previo > 30 * 60 else 0)
 
     celdas = {}
-    total, leidos = 0, 0
+    total, leidos, faltan = 0, 0, []
     with ThreadPoolExecutor(8) as pool:
-        for r in pool.map(leer_archivo, claves):
+        for c, r in zip(claves, pool.map(leer_archivo, claves)):
+            if r is REINTENTAR:
+                faltan.append(inicio_archivo(c))
+                continue
             if r is None:
                 continue
             leidos += 1
@@ -200,6 +214,15 @@ def main():
                 k = (a, b, minuto)
                 celdas[k] = celdas.get(k, 0) + 1
     log("Archivos leídos: %d de %d · destellos en la zona: %d · celdas: %d" % (leidos, len(claves), total, len(celdas)))
+    if faltan:
+        corte = int(min(faltan) // 60 * 60)
+        log("No se pudieron bajar %d archivos: se manda hasta las %s UTC y el resto lo pide la corrida siguiente"
+            % (len(faltan), time.strftime("%H:%M", time.gmtime(corte))))
+        if corte <= desde:
+            log("No hay ningún minuto completo para mandar.")
+            sys.exit(1 if not previo or hasta - previo > 30 * 60 else 0)
+        hasta = corte
+        celdas = {k: n for k, n in celdas.items() if k[2] * 60 < hasta}
     # [lat ×100, lon ×100, minuto UTC (desde 1970), cantidad]
     rayos = [[int(round(a * CELDA * 100)), int(round(b * CELDA * 100)), m, n] for (a, b, m), n in sorted(celdas.items(), key=lambda x: x[0][2])]
     cuerpo = json.dumps({"fuente": "GOES-19 GLM", "desde": desde, "hasta": hasta, "celda": CELDA, "archivos": leidos,
