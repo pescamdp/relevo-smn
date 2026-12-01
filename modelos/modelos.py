@@ -264,9 +264,26 @@ def enteros(a, fac=10.0):
     return [None if not np.isfinite(x) else int(round(float(x) * fac)) for x in np.asarray(a).ravel()]
 
 
-def grilla_mapa(g):
-    """Viento (u, v en m/s), ráfagas (m/s) y temperatura (°C) en la grilla del mapa."""
+def grilla_mapa(g, go=None):
+    """Viento (u, v en m/s), ráfagas (m/s), temperatura (°C) y olas del GFS-Wave (altura en m, dirección de donde
+    vienen en grados, período en s) en la grilla del mapa. En tierra las olas quedan sin dato."""
     out = {}
+    if go and "hs" in go and "dir" in go:
+        hs = go["hs"].region(G_LATS, G_LONS)
+        hs[(hs < 0) | (hs > 25)] = np.nan
+        out["o"] = enteros(hs)
+        # la dirección se promedia como vector para no mezclar 350° con 10°
+        rad = np.radians(go["dir"].v)
+        cs, sn = Grilla.__new__(Grilla), Grilla.__new__(Grilla)
+        for x, val in ((cs, np.cos(rad)), (sn, np.sin(rad))):
+            x.__dict__.update({k: getattr(go["dir"], k) for k in ("ni", "nj", "lat0", "lon0", "di", "dj", "jpos")}); x.v = val
+        d = (np.degrees(np.arctan2(sn.region(G_LATS, G_LONS), cs.region(G_LATS, G_LONS))) + 360.0) % 360.0
+        d[~np.isfinite(hs)] = np.nan
+        out["w"] = enteros(d, 1.0)
+        if "per" in go:
+            pe = go["per"].region(G_LATS, G_LONS)
+            pe[~np.isfinite(hs) | (pe < 0) | (pe > 30)] = np.nan
+            out["p"] = enteros(pe, 1.0)
     if "u" in g and "v" in g:
         out["u"] = enteros(g["u"].region(G_LATS, G_LONS))
         out["v"] = enteros(g["v"].region(G_LATS, G_LONS))
@@ -281,13 +298,13 @@ def procesar_paso(fecha, ciclo, fh, puntos, con_olas, con_grilla=False):
     atm, ventanas = bajar_campos(url_atm(fecha, ciclo, fh), ATM)
     ola = bajar_campos(url_ola(fecha, ciclo, fh), OLA)[0] if con_olas else {}
     g = {k: Grilla(b) for k, b in atm.items()}
+    go = {k: Grilla(b) for k, b in ola.items()}
     mapa = None
     if con_grilla:
         try:
-            mapa = grilla_mapa(g)
+            mapa = grilla_mapa(g, go)
         except Exception as e:
             log("No se pudo armar la grilla del plazo", fh, e)
-    go = {k: Grilla(b) for k, b in ola.items()}
     filas = []
     for p in puntos:
         la, lo = p["lat"], p["lon"]
