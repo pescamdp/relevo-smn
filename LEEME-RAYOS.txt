@@ -1,0 +1,23 @@
+RAYOS (sensor GLM del satélite GOES-19 de NOAA) — qué es y cómo se instala
+
+Qué hace: cada 10 minutos GitHub baja los archivos públicos del sensor de rayos GLM (NOAA, datos abiertos
+y gratuitos), se queda con los destellos de buena calidad sobre media Sudamérica y el mar argentino, los agrupa
+por zonas de unos 10 km y por minuto, y se los manda firmados al worker de Pesca (pizarron-api).
+El mapa del Clima los muestra en la capa "Rayos" (por ahora solo con el enlace de prueba ?prueba=1).
+
+Va en el MISMO repositorio relevo-smn: usa las mismas claves (RELEVO_SECRET y WORKER_URL), no hay que crear ninguna.
+
+1) En el repositorio relevo-smn, subí estos archivos respetando las carpetas:
+   - rayos/rayos.py
+   - rayos/requisitos.txt
+   - .github/workflows/rayos.yml
+
+2) Subí el worker-pizarron-api.js nuevo y el sitio.
+
+3) Probalo: en GitHub, pestaña Actions > "Rayos GLM" > Run workflow. Tarda menos de un minuto.
+   En el log tiene que decir "Archivos del GLM: ..." (unos 90 la primera vez), "Archivos leídos: ..." y
+   "Respuesta del worker: 200". Si no hay tormentas, "destellos en la zona: 0" es normal.
+   Si algo sale distinto, copiame las últimas líneas del log.
+
+Minutos de GitHub: si el repositorio es público no hay límite. Si es privado, esto usa alrededor de
+1 minuto cada 10 (unos 4.300 por mes) y los gratis son 2.000: en ese caso avisame y lo pasamos a cada 20 minutos.
