@@ -22,6 +22,7 @@ import json
 import math
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -43,13 +44,35 @@ MODELOS = {
 }
 
 
+def pedir(u, rango=None, cabeza=False, intentos=3, timeout=30):
+    """Como M.pedir pero con menos espera por intento y diciendo en el log por qué falló."""
+    h = dict(UA)
+    if rango:
+        h["Range"] = "bytes=%d-%d" % rango
+    ultimo = None
+    for k in range(intentos):
+        try:
+            req = urllib.request.Request(u, headers=h, method="HEAD" if cabeza else "GET")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return True if cabeza else r.read()
+        except urllib.error.HTTPError as e:
+            ultimo = "HTTP %d" % e.code
+            if e.code in (403, 404):
+                break
+        except Exception as e:
+            ultimo = type(e).__name__ + ": " + str(e)[:80]
+        time.sleep(2 * (k + 1))
+    M.log("sin respuesta (%s): %s" % (ultimo, u.rsplit("/", 1)[-1]))
+    return None
+
+
 def url(fecha, hh, ruta, stream, paso):
     return "%s/%s/%02dz/%s/0p25/%s/%s%02d0000-%dh-%s-fc.grib2" % (BASE, fecha, hh, ruta, stream, fecha, hh, paso, stream)
 
 
 def indice(u):
     """El índice del ECMWF es una línea JSON por campo: param, levtype, _offset y _length."""
-    t = M.pedir(u[:-6] + ".index")
+    t = pedir(u[:-6] + ".index")
     if not t:
         return None
     out = {}
@@ -67,14 +90,17 @@ def indice(u):
 def bajar(u, params):
     idx = indice(u)
     if not idx:
+        M.log("sin índice:", u.rsplit("/", 1)[-1])
         return None
     res = {}
     for p in params:
         if p in idx:
             o, n = idx[p]
-            b = M.pedir(u, (o, o + n - 1))
+            b = pedir(u, (o, o + n - 1))
             if b:
                 res[p] = M.Grilla(b)
+            else:
+                M.log("campo sin bajar:", p, u.rsplit("/", 1)[-1])
     return res
 
 
@@ -88,7 +114,7 @@ def corrida(rutas, stream, ultimo):
             continue
         f = c.strftime("%Y%m%d")
         for ruta in rutas:
-            if M.pedir(url(f, c.hour, ruta, stream, ultimo)[:-6] + ".index", cabeza=True):
+            if pedir(url(f, c.hour, ruta, stream, ultimo)[:-6] + ".index", cabeza=True):
                 return c, ruta
     return None, None
 
@@ -109,7 +135,7 @@ def procesar(nombre, cfg, puntos):
         return None
     fecha, hh = c.strftime("%Y%m%d"), c.hour
     M.log(nombre + ": corrida", fecha, "%02dz" % hh)
-    olas = nombre == "IFS" and bool(M.pedir(url(fecha, hh, "ifs", "wave", pasos[-1])[:-6] + ".index", cabeza=True))
+    olas = nombre == "IFS" and bool(pedir(url(fecha, hh, "ifs", "wave", pasos[-1])[:-6] + ".index", cabeza=True))
     if nombre == "IFS":
         M.log("Olas del ECMWF:", "sí" if olas else "no disponibles en esta corrida")
 
@@ -144,7 +170,7 @@ def procesar(nombre, cfg, puntos):
         return fh, filas, sorted(g.keys()), sorted((go or {}).keys())
 
     res, va, vo = {}, set(), set()
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+    with cf.ThreadPoolExecutor(max_workers=4) as pool:
         for f in cf.as_completed([pool.submit(paso, fh) for fh in pasos]):
             try:
                 fh, filas, a, o = f.result()
@@ -189,17 +215,23 @@ def enviar(paquete):
         cuerpo = json.dumps({"modelo": paquete["modelo"], "corrida": paquete["corrida"], "puntos": pts[i:i + 40], "total": len(pts),
                              "olas": paquete.get("olas", False)}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         firma = hmac.new(SECRET.encode("utf-8"), cuerpo, hashlib.sha256).hexdigest()
-        req = urllib.request.Request(WORKER + "/api/interno/modelo2", data=cuerpo, method="POST",
-                                     headers={"Content-Type": "application/json", "X-Firma": firma, **UA})
-        try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                M.log("Respuesta del worker (%s):" % paquete["modelo"], r.status, r.read()[:120])
-        except urllib.error.HTTPError as e:
-            ok = False
-            M.log("Respuesta del worker (%s):" % paquete["modelo"], e.code, e.read()[:200])
-        except Exception as e:
-            ok = False
-            M.log("No se pudo enviar:", e)
+        enviado = False
+        for intento in range(3):
+            req = urllib.request.Request(WORKER + "/api/interno/modelo2", data=cuerpo, method="POST",
+                                         headers={"Content-Type": "application/json", "X-Firma": firma, **UA})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    M.log("Respuesta del worker (%s):" % paquete["modelo"], r.status, r.read()[:120])
+                enviado = True
+                break
+            except urllib.error.HTTPError as e:
+                M.log("Respuesta del worker (%s) intento %d:" % (paquete["modelo"], intento + 1), e.code, e.read()[:200])
+                if e.code < 500:      # 4xx: reintentar no sirve
+                    break
+            except Exception as e:
+                M.log("No se pudo enviar (intento %d):" % (intento + 1), e)
+            time.sleep(5 * (intento + 1))
+        ok = ok and enviado
     return ok
 
 
@@ -225,7 +257,11 @@ def main():
             M.log("Guardado salida-ecmwf-%s.json" % nombre)
         else:
             todo_ok = enviar(paq) and todo_ok
-    if not algun or not todo_ok:
+    if not algun:
+        M.log("FALLO: ningún modelo generó datos.")
+        sys.exit(1)
+    if not todo_ok:
+        M.log("FALLO: al menos un envío al worker no se completó.")
         sys.exit(1)
 
 
