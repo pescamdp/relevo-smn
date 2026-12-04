@@ -1,0 +1,60 @@
+name: Modelos nuevos (ECMWF, GEFS, Copernicus)
+on:
+  schedule:
+    # 4 veces por día (06:17, 12:17, 18:17 y 00:17 de la Argentina). Cada programa toma la corrida completa más nueva
+    # que encuentre publicada: el ECMWF de 00 UTC está entero a media mañana y el de 12 UTC a la noche.
+    - cron: "17 3,9,15,21 * * *"
+  push:
+    paths:
+      - "modelos/ecmwf.py"
+      - "modelos/gefs.py"
+      - "modelos/cmems.py"
+      - ".github/workflows/modelos2.yml"
+  workflow_dispatch: {}
+concurrency:
+  group: modelos2
+  cancel-in-progress: false
+jobs:
+  ecmwf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install eccodes eccodeslib numpy
+      - run: python modelos/ecmwf.py
+        env:
+          RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          # Para probar el espejo de Google (quitar el # de la línea siguiente):
+          # ECMWF_BASE: https://storage.googleapis.com/ecmwf-open-data
+  gefs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install eccodes eccodeslib numpy
+      - run: python modelos/gefs.py
+        env:
+          RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+  copernicus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install eccodes eccodeslib numpy copernicusmarine
+      - run: python modelos/cmems.py
+        env:
+          RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          COPERNICUSMARINE_SERVICE_USERNAME: ${{ secrets.COPERNICUSMARINE_SERVICE_USERNAME }}
+          COPERNICUSMARINE_SERVICE_PASSWORD: ${{ secrets.COPERNICUSMARINE_SERVICE_PASSWORD }}
