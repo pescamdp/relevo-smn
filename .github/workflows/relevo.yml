@@ -8,35 +8,47 @@ on:
 concurrency:
   group: relevo
   cancel-in-progress: false
+# Dos partes independientes: si una falla, la otra corre igual y no arrastra a la otra.
 jobs:
-  relevo:
+  alertas:
     runs-on: ubuntu-latest
-    timeout-minutes: 9
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      # lista de documentos ya mandados en corridas anteriores (así cada corrida lee solo lo nuevo)
+      - uses: actions/cache/restore@v4
+        with:
+          path: .cache-relevo
+          key: cap-vistos-${{ github.run_id }}
+          restore-keys: cap-vistos-
       - run: node relevo.mjs
-        # si el SMN no contesta, se corta a los 4 minutos y los rayos corren igual
         timeout-minutes: 4
         env:
           RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
-      - uses: actions/setup-python@v5
+          VISTOS: .cache-relevo/vistos.json
+      - uses: actions/cache/save@v4
         if: always()
+        with:
+          path: .cache-relevo
+          key: cap-vistos-${{ github.run_id }}-${{ github.run_attempt }}
+  rayos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: rayos/requisitos.txt
       - run: pip install -r rayos/requisitos.txt
-        if: always()
         timeout-minutes: 2
-        continue-on-error: true
       - run: python rayos/rayos.py
-        if: always()
         timeout-minutes: 4
-        continue-on-error: true
         env:
           RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
