@@ -17,6 +17,8 @@ Es una prueba: no cambia nada de lo que ve la gente.
      vientomar/vientomar.py
      vientomar/requisitos.txt
      .github/workflows/vientomar.yml
+     pronlluvia/pronlluvia.mjs              (pronóstico de lluvia por estación, ver abajo)
+     .github/workflows/pronlluvia.yml
 
 4) Desplegá el worker del pizarrón (worker-pizarron-api.js).
 
@@ -27,3 +29,8 @@ Es una prueba: no cambia nada de lo que ve la gente.
    Puede que en la primera corrida no haya pasadas: el satélite pasa a la mañana y a la noche.
 
 Datos: copyright EUMETSAT (OSI SAF, producto costero de KNMI), distribuidos por PO.DAAC de NASA. Uso libre citando la fuente.
+
+PRONÓSTICO DE LLUVIA POR ESTACIÓN (para el cotejo en Administración → 🌧️ Lluvia satelital)
+Cada 3 horas guarda la posibilidad de lluvia de Pablo en cada estación (sin las correcciones por lo medido), para compararla
+con el satélite y con lo que miden las estaciones. No necesita secretos nuevos: usa RELEVO_SECRET y WORKER_URL.
+Para probarlo: Actions → "Pronóstico de lluvia por estación" → Run workflow. El registro tiene que decir "Worker: 200".
