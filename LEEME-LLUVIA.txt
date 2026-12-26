@@ -1,0 +1,32 @@
+LLUVIA ESTIMADA POR SATÉLITE (prueba oculta) — qué es y cómo se instala
+
+Qué hace: cada 10 minutos, junto con el relevo del SMN y los rayos, GitHub baja la estimación de lluvia del satélite
+GOES-19 que publica NOAA (Enterprise Rain Rate, datos abiertos y gratuitos), recorta media Sudamérica y el mar
+argentino, arma una imagen con 6 niveles de intensidad y se la manda firmada al worker de Pesca (pizarron-api).
+El worker guarda las de las últimas 2 horas. En el mapa del Clima aparece la casilla «Lluvia (prueba)», que por ahora
+solo ven el administrador y quien entra una vez con el enlace de prueba ?lluvia=1.
+
+Va en el MISMO repositorio relevo-smn y usa las mismas claves (RELEVO_SECRET y WORKER_URL): no hay que crear ninguna.
+
+1) En el repositorio relevo-smn, subí estos archivos respetando las carpetas:
+   - lluvia/lluvia.py
+   - lluvia/requisitos.txt
+   - .github/workflows/relevo.yml   (reemplaza al que está: es el mismo con la parte «lluvia» agregada al final)
+
+2) Subí el worker-pizarron-api.js nuevo y el sitio.
+
+3) Probalo: en GitHub, pestaña Actions > «Relevo SMN» > Run workflow. Cuando termine, entrá a la corrida y tocá la
+   parte «lluvia». En el registro tiene que decir:
+     «Archivos en el depósito: …», «Variables del archivo: …», «Lluvia en …» y, por cada imagen,
+     «… → worker 200».
+   La primera corrida manda 4 imágenes; en media hora ya están las 2 horas completas.
+   Si algo sale distinto, copiame las últimas líneas de ese registro (sobre todo las que dicen «Variables del archivo»
+   y «Atributos generales»): con eso lo ajusto.
+
+Si la parte «lluvia» falla, la tarea igual queda en verde (no molesta al relevo ni a los rayos ni al semáforo).
+
+Para verla en la app: abrí el Clima con ?lluvia=1 al final de la dirección (por ejemplo
+https://pescamardelplata.app/clima/clima.html?lluvia=1), entrá al mapa en tiempo real y marcá «Lluvia (prueba)».
+Queda guardado en ese teléfono; con ?lluvia=0 se saca.
+
+Minutos de GitHub: con el repositorio público no hay límite.
