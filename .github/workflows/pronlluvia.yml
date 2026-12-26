@@ -1,0 +1,26 @@
+name: Pronóstico de lluvia por estación
+on:
+  schedule:
+    # cada 3 horas, a los 41 minutos
+    - cron: "41 */3 * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: pronlluvia
+  cancel-in-progress: false
+# Guarda la posibilidad de lluvia de Pablo en cada estación (sin las correcciones por lo medido), para cotejarla en
+# Administración con el satélite y con lo que miden las estaciones. Prueba: no cambia lo que ve la gente.
+jobs:
+  pronlluvia:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node pronlluvia/pronlluvia.mjs
+        timeout-minutes: 4
+        env:
+          RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
