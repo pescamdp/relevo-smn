@@ -325,8 +325,48 @@ def indices(eje, valores):
 _mapa_cache = {}
 
 
+def limpiar_latlon(la, lo):
+    """Latitudes/longitudes con relleno o fuera de rango -> NaN; longitudes a -180..180."""
+    la = np.array(la, dtype="float32")
+    lo = np.array(lo, dtype="float32")
+    malo = ~np.isfinite(la) | ~np.isfinite(lo) | (np.abs(la) > 90) | (np.abs(lo) > 360)
+    la[malo] = np.nan
+    lo[malo] = np.nan
+    lo = np.where(lo > 180, lo - 360, lo)
+    return la, lo
+
+
+def mapear_2d(V, kla, klo, forma, LAT):
+    """Grilla con la latitud y longitud de cada píxel (2D): se recorta la parte que cae en la zona y cada píxel del
+    archivo se vuelca en el píxel del mapa que le toca (si caen varios, queda el máximo)."""
+    paso = 16
+    la_s, lo_s = limpiar_latlon(leer(V[kla], (slice(None, None, paso), slice(None, None, paso))),
+                                leer(V[klo], (slice(None, None, paso), slice(None, None, paso))))
+    with np.errstate(invalid="ignore"):
+        m = (la_s >= LAT_S - 1) & (la_s <= LAT_N + 1) & (lo_s >= LON_O - 1) & (lo_s <= LON_E + 1)
+    if not m.any():
+        raise RuntimeError("La zona del mapa no cae dentro del archivo")
+    rr, cc = np.nonzero(m)
+    r0, r1 = max(0, (int(rr.min()) - 1) * paso), min(forma[0], (int(rr.max()) + 2) * paso)
+    c0, c1 = max(0, (int(cc.min()) - 1) * paso), min(forma[1], (int(cc.max()) + 2) * paso)
+    clave = ("2d", forma, r0, r1, c0, c1, float(np.nan_to_num(la_s[rr[0], cc[0]])), float(np.nan_to_num(lo_s[rr[0], cc[0]])))
+    if clave not in _mapa_cache:
+        la, lo = limpiar_latlon(leer(V[kla], (slice(r0, r1), slice(c0, c1))), leer(V[klo], (slice(r0, r1), slice(c0, c1))))
+        h, w = LAT.shape
+        yN, yS = float(merc(LAT_N)), float(merc(LAT_S))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ox = np.floor((lo - LON_O) / (LON_E - LON_O) * w)
+            oy = np.floor((yN - merc(la)) / (yN - yS) * h)
+            ok = np.isfinite(ox) & np.isfinite(oy) & (ox >= 0) & (ox < w) & (oy >= 0) & (oy < h)
+        idx = np.full(la.shape, -1, dtype="int64")
+        idx[ok] = oy[ok].astype("int64") * w + ox[ok].astype("int64")
+        _mapa_cache[clave] = idx
+    return {"modo": "volcar", "r0": r0, "r1": r1, "c0": c0, "c1": c1, "idx": _mapa_cache[clave],
+            "como": "latitud y longitud de cada píxel (%s/%s)" % (kla, klo)}
+
+
 def mapear(f, V, var, LAT, LON):
-    """Para cada píxel de salida, el (fila, columna) del archivo, según su grilla. Devuelve (fil, col, descripción)."""
+    """Cómo pasar del archivo al mapa, según la grilla que traiga."""
     d = V[var]
     forma = d.shape[-2:]
     P = proyeccion(f, V, var)
@@ -343,7 +383,7 @@ def mapear(f, V, var, LAT, LON):
         fil, col = _mapa_cache[clave]
         if forma == (x.size, y.size) and forma != (y.size, x.size):
             fil, col = col, fil     # guardado al revés (x, y)
-        return fil, col, "grilla del satélite (x/y, lon %.1f)" % P["longitude_of_projection_origin"]
+        return {"modo": "tomar", "fil": fil, "col": col, "como": "grilla del satélite (x/y, lon %.1f)" % P["longitude_of_projection_origin"]}
     kla = buscar(V, ["lat", "latitude", "Latitude", "LAT", "Lat"], 1)
     klo = buscar(V, ["lon", "longitude", "Longitude", "LON", "Lon"], 1)
     if kla and klo:
@@ -355,8 +395,30 @@ def mapear(f, V, var, LAT, LON):
         fil, col = _mapa_cache[clave]
         if forma == (lo.size, la.size) and forma != (la.size, lo.size):
             fil, col = col, fil
-        return fil, col, "grilla lat/lon (%.3f°)" % abs(float(la[1] - la[0]))
-    raise RuntimeError("No encontré la grilla (ni x/y con la proyección del satélite ni lat/lon de una dimensión)")
+        return {"modo": "tomar", "fil": fil, "col": col, "como": "grilla lat/lon (%.3f°)" % abs(float(la[1] - la[0]))}
+    kla = buscar(V, ["Latitude", "latitude", "lat", "LAT", "Lat"], 2)
+    klo = buscar(V, ["Longitude", "longitude", "lon", "LON", "Lon"], 2)
+    if kla and klo and V[kla].shape == forma and V[klo].shape == forma:
+        return mapear_2d(V, kla, klo, forma, LAT)
+    raise RuntimeError("No encontré la grilla (ni x/y con la proyección del satélite ni latitud/longitud)")
+
+
+def rellenar(val, pasadas=2):
+    """Píxeles del mapa sin ningún píxel del archivo (huecos entre los del satélite): toman el máximo de sus vecinos."""
+    h, w = val.shape
+    for _ in range(pasadas):
+        hueco = np.isnan(val)
+        if not hueco.any():
+            break
+        p = np.pad(np.where(np.isnan(val), -np.inf, val), 1, constant_values=-np.inf)
+        mx = np.full(val.shape, -np.inf, dtype="float32")
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    np.maximum(mx, p[1 + dy:1 + dy + h, 1 + dx:1 + dx + w], out=mx)
+        llenar = hueco & np.isfinite(mx)
+        val[llenar] = mx[llenar]
+    return val
 
 
 def calidad_ok(dqf):
@@ -380,8 +442,12 @@ def a_mm_h(a, unidades):
     return a, "mm/h"
 
 
+def atributos(ds, claves=("scale_factor", "add_offset", "_FillValue", "_Unsigned", "valid_range", "missing_value", "flag_values", "flag_meanings")):
+    return ", ".join("%s=%s" % (k, texto(ds.attrs.get(k))[:120]) for k in claves if k in ds.attrs) or "sin atributos de escala"
+
+
 def procesar(b, nombre, LAT, LON, primera):
-    """bytes del NetCDF -> dict con la imagen y las celdas, o None si no sirve."""
+    """bytes del NetCDF -> dict con la imagen y las celdas."""
     with h5py.File(io.BytesIO(b), "r") as f:
         V = conjuntos(f)
         if primera:
@@ -389,25 +455,49 @@ def procesar(b, nombre, LAT, LON, primera):
         var = buscar_lluvia(V)
         if not var:
             raise RuntimeError("No encontré la variable de lluvia")
-        fil, col, como = mapear(f, V, var, LAT, LON)
-        ok = (fil >= 0) & (col >= 0)
-        if not ok.any():
-            raise RuntimeError("La zona del mapa no cae dentro del archivo")
-        r0, r1, c0, c1 = int(fil[ok].min()), int(fil[ok].max()) + 1, int(col[ok].min()), int(col[ok].max()) + 1
+        M = mapear(f, V, var, LAT, LON)
         d = V[var]
         pre = (0,) * (len(d.shape) - 2)      # si tiene una dimensión de tiempo adelante, la primera
-        rec = leer(d, pre + (slice(r0, r1), slice(c0, c1)))
+        if M["modo"] == "tomar":
+            fil, col = M["fil"], M["col"]
+            ok = (fil >= 0) & (col >= 0)
+            if not ok.any():
+                raise RuntimeError("La zona del mapa no cae dentro del archivo")
+            r0, r1, c0, c1 = int(fil[ok].min()), int(fil[ok].max()) + 1, int(col[ok].min()), int(col[ok].max()) + 1
+        else:
+            r0, r1, c0, c1 = M["r0"], M["r1"], M["c0"], M["c1"]
+        ventana = pre + (slice(r0, r1), slice(c0, c1))
+        rec = leer(d, ventana)
         unidades = texto(d.attrs.get("units"))
         rec, conv = a_mm_h(rec, unidades)
         kq = buscar(V, ["DQF", "dqf", "DQF_Overall", "quality_flag", "QC"])
+        resumen_q = "sin variable de calidad"
         if kq and V[kq].shape[-2:] == d.shape[-2:]:
-            q = np.asarray(V[kq][pre + (slice(r0, r1), slice(c0, c1))])
+            q = np.asarray(V[kq][ventana])
             buenos, sig = calidad_ok(V[kq])
-            rec[~np.isin(q, list(buenos))] = np.nan
+            fuera = ~np.isin(q, list(buenos)) & np.isfinite(rec)
+            con_lluvia = np.isfinite(rec) & (rec >= CORTES[0])
+            # si la calidad descartara casi todo, no se usa (y queda escrito): mejor ver algo que una imagen vacía
+            if fuera.mean() > 0.6:
+                resumen_q = "«%s» descartaría el %d%% de la zona: no se usa" % (kq, round(fuera.mean() * 100))
+            else:
+                rec[fuera] = np.nan
+                resumen_q = "«%s» acepta %s, saca el %d%% de la zona y el %d%% de lo que tenía lluvia" % (
+                    kq, sorted(buenos), round(fuera.mean() * 100), round((fuera & con_lluvia).sum() * 100 / max(1, con_lluvia.sum())))
+            if primera:
+                vals, cuenta = np.unique(q, return_counts=True)
+                log("Calidad «%s» (%s): %s" % (kq, atributos(V[kq])[:300], ", ".join("%s: %d%%" % (v, round(c * 100 / q.size)) for v, c in zip(vals.tolist()[:12], cuenta.tolist()[:12]))))
+        if M["modo"] == "tomar":
+            val = np.full(LAT.shape, np.nan, dtype="float32")
+            val[ok] = rec[fil[ok] - r0, col[ok] - c0]
         else:
-            buenos, sig, kq = None, "", None
-        val = np.full(LAT.shape, np.nan, dtype="float32")
-        val[ok] = rec[fil[ok] - r0, col[ok] - c0]
+            idx = M["idx"].ravel()
+            v = rec.ravel()
+            okv = (idx >= 0) & np.isfinite(v)
+            plano = np.full(LAT.size, -np.inf, dtype="float32")
+            np.maximum.at(plano, idx[okv], v[okv])
+            plano[~np.isfinite(plano)] = np.nan
+            val = rellenar(plano.reshape(LAT.shape))
         t, s = None, texto(f.attrs.get("time_coverage_start")).strip()
         if s:
             try:
@@ -416,8 +506,11 @@ def procesar(b, nombre, LAT, LON, primera):
             except ValueError:
                 t = None
         if primera:
-            log("Lluvia en «%s» (%s, %s), %s; calidad: %s" % (var, unidades or "sin unidades", conv, como,
-                ("«%s» acepta %s de: %s" % (kq, sorted(buenos), sig[:200])) if kq else "sin variable de calidad"))
+            fin = rec[np.isfinite(rec)]
+            log("Lluvia en «%s» (%s, %s; %s), %s. En la zona: máx %.1f mm/h, %d%% de píxeles con lluvia"
+                % (var, unidades or "sin unidades", conv, atributos(d), M["como"], float(fin.max()) if fin.size else 0,
+                   round((fin >= CORTES[0]).mean() * 100) if fin.size else 0))
+            log("Calidad:", resumen_q)
     if t is None:
         t = hora_nombre(nombre)
     if t is None:
@@ -548,7 +641,6 @@ def main():
             fallas += 1
             if primera:
                 with h5py.File(io.BytesIO(b), "r") as f:
-                    log("Variables del archivo:", describir(f, conjuntos(f))[:2000])
                     log("Atributos generales:", "; ".join("%s=%s" % (k, texto(v)[:60]) for k, v in list(f.attrs.items())[:30]))
             primera = False
             continue
