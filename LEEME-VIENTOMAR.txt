@@ -1,0 +1,29 @@
+VIENTO EN EL MAR (satélite ASCAT) — cómo ponerlo en marcha
+
+Qué hace: cada hora busca las pasadas nuevas de los satélites Metop-B y Metop-C sobre el Mar Argentino, las manda al
+worker y el worker las compara con el WRF, el GFS y el ECMWF. Se ve en Administración → 🌬️ Viento en el mar.
+Es una prueba: no cambia nada de lo que ve la gente.
+
+1) Cuenta gratuita de NASA Earthdata
+   Entrá a https://urs.earthdata.nasa.gov y tocá "Register". Elegí un usuario y una clave (y confirmá el correo).
+
+2) Los dos secretos en GitHub (repositorio relevo-smn)
+   Settings → Secrets and variables → Actions → New repository secret:
+     EARTHDATA_USERNAME   → tu usuario de Earthdata
+     EARTHDATA_PASSWORD   → tu clave de Earthdata
+   Los valores los escribís vos ahí: no hace falta pasármelos.
+
+3) Subí estos archivos al repositorio relevo-smn, respetando las carpetas:
+     vientomar/vientomar.py
+     vientomar/requisitos.txt
+     .github/workflows/vientomar.yml
+
+4) Desplegá el worker del pizarrón (worker-pizarron-api.js).
+
+5) Probalo: en GitHub → Actions → "Viento en el mar (satélite)" → Run workflow.
+   En el registro tiene que decir cuántas pasadas encontró y "Worker: 200".
+   Si dice que no pudo entrar a Earthdata, revisá el usuario y la clave.
+   Si al bajar aparece un error 401, entrá a Earthdata con tu cuenta y aceptá el acceso de PO.DAAC si te lo pide.
+   Puede que en la primera corrida no haya pasadas: el satélite pasa a la mañana y a la noche.
+
+Datos: copyright EUMETSAT (OSI SAF, producto costero de KNMI), distribuidos por PO.DAAC de NASA. Uso libre citando la fuente.
