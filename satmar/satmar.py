@@ -332,14 +332,33 @@ def grilla_horas(src, blat, blon, archivos, pasadas):
         return out, 0
     jj = idx_cercano(blat, LAT_N - (np.arange(nj) + 0.5) * PASO_H)
     ii = idx_cercano(blon, LON_O + (np.arange(ni) + 0.5) * PASO_H)
+    blat, blon = np.asarray(blat, dtype="float64"), np.asarray(blon, dtype="float64")
     hechas = 0
     for a, j in enumerate(jj):
+        la_n = LAT_N - a * PASO_H
+        filas = np.nonzero((blat <= la_n) & (blat > la_n - PASO_H))[0]
         for b, i in enumerate(ii):
             k = int(src[j, i])
+            la, lo = LAT_N - (a + 0.5) * PASO_H, LON_O + (b + 0.5) * PASO_H
             if k < 0:
-                continue
+                # 27/12: si el centro de la celda no tiene dato (cae en tierra, en la costa, o tiene nubes), se usa el
+                # archivo que dio más datos dentro de la celda y el centro de esos datos (antes las celdas de la costa
+                # quedaban sin hora y la app no podía mostrar la foto de la pasada)
+                if not len(filas):
+                    continue
+                lo_o = LON_O + b * PASO_H
+                cols = np.nonzero((blon >= lo_o) & (blon < lo_o + PASO_H))[0]
+                if not len(cols):
+                    continue
+                v = src[filas[0]:filas[-1] + 1, cols[0]:cols[-1] + 1]
+                ok = v >= 0
+                if not ok.any():
+                    continue
+                k = int(np.bincount(v[ok].astype("int64")).argmax())
+                rr, cc = np.nonzero(v == k)
+                la, lo = float(blat[filas[0] + rr].mean()), float(blon[cols[0] + cc].mean())
             fecha, sat = archivos[k][1], archivos[k][2]
-            t = hora_en(pasadas.get((sat, fecha), []), LAT_N - (a + 0.5) * PASO_H, LON_O + (b + 0.5) * PASO_H)
+            t = hora_en(pasadas.get((sat, fecha), []), la, lo)
             if t:
                 out[a, b] = t // 60; hechas += 1
     return out, hechas
