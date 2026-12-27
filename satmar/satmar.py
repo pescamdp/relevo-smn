@@ -9,6 +9,8 @@ Temperatura del agua y clorofila del Mar Argentino por satélite, para Pesca Mar
 - Clorofila: VIIRS de los satélites NOAA-20, NOAA-21 y Suomi-NPP (OB.DAAC de la NASA, versión casi en tiempo real, 4 km).
   Las nubes la tapan, así que se arma un mosaico de los últimos 3 días: en cada punto, el dato más nuevo que haya.
   Mucha clorofila = agua verde, con plancton; poca = agua azul y clara.
+- Diferencia con lo normal (27/12): el mismo archivo de MUR trae cuánto más cálida o fría está el agua que lo normal para
+  la fecha (sst_anomaly); se manda en la misma grilla de 0,05°.
 - Transparencia (27/12): Kd490 de los mismos satélites VIIRS (cuánto se apaga la luz al bajar en el agua: más bajo, más clara),
   con el mismo mosaico de 3 días. Sirve para decir si el agua está clara o turbia y para saber cuándo la clorofila es confiable
   (con agua turbia, el satélite confunde la arena en suspensión con plancton).
@@ -199,6 +201,10 @@ def procesar_temperatura(ruta, granulo):
         if "sea_ice_fraction" in ds.variables:
             hi = var_2d(ds, "sea_ice_fraction", j, i)
             k = np.where(np.isfinite(hi) & (hi > 0.15), np.nan, k)
+        # diferencia con lo normal para la fecha (27/12): MUR la trae en el mismo archivo (sst_anomaly, en kelvin = °C)
+        an = var_2d(ds, "sst_anomaly", j, i) if "sst_anomaly" in ds.variables else None
+        if an is not None:
+            an = np.where(np.isfinite(k) & (an > -15) & (an < 15), an, np.nan)
         fecha = None
         if "time" in ds.variables:
             tv = ds.variables["time"]
@@ -218,6 +224,8 @@ def procesar_temperatura(ruta, granulo):
     # orden norte -> sur, para trabajar más cómodo
     if lat[0] < lat[-1]:
         t, lat = t[::-1], lat[::-1]
+        if an is not None:
+            an = an[::-1]
     # frentes, en una grilla de 0,02° (alcanza para ver los frentes y es más rápida)
     f = max(1, int(round(PASO_T / max(1e-6, abs(float(lat[0] - lat[1]))))))
     t2, la2, lo2 = t[::f, ::f], lat[::f], lon[::f]
@@ -239,6 +247,7 @@ def procesar_temperatura(ruta, granulo):
     for jj, ii in zip(*np.where(np.isfinite(gf))):
         celdas_f.append([int(round((LAT_N - (jj + 0.5) * GRILLA) * 100)), int(round((LON_O + (ii + 0.5) * GRILLA) * 100)), 2 if gf[jj, ii] >= 1.5 else 1])
     datos = np.where(np.isfinite(g), np.round(g * 100), -32768)
+    ga = a_grilla(an, lat, lon) if an is not None else None
     vale = t[np.isfinite(t)]
     log("Temperatura %s: %.1f a %.1f °C, %d celdas de frente (%d fuertes), imagen %d KB, frentes %d KB" %
         (fecha, float(vale.min()), float(vale.max()), len(celdas_f), sum(1 for c in celdas_f if c[2] == 2), len(img) // 1024, len(imgf) // 1024))
@@ -246,6 +255,7 @@ def procesar_temperatura(ruta, granulo):
             "b": [LAT_S, LON_O, LAT_N, LON_E], "img": {"paso": PASO_T, "png": base64.b64encode(img).decode("ascii")},
             "frentes": {"png": base64.b64encode(imgf).decode("ascii"), "celdas": celdas_f, "umbral": [FRENTE, FRENTE_FUERTE]},
             "grilla": {"paso": GRILLA, "n": LAT_N, "o": LON_O, "ni": int(ni), "nj": int(nj), "escala": 0.01, "datos": b64_i16(datos)},
+            "anomalia": ({"escala": 0.01, "datos": b64_i16(np.where(np.isfinite(ga), np.round(ga * 100), -32768))} if ga is not None else None),
             "escala": {"min": T_MIN, "max": T_MAX, "paso": T_PASO, "colores": COL_T},
             "stats": {"min": round(float(vale.min()), 1), "max": round(float(vale.max()), 1)}}
 
