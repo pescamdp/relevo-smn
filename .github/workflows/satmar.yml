@@ -1,0 +1,32 @@
+name: Temperatura del agua y clorofila (satélite)
+on:
+  schedule:
+    # cada 6 horas (el satélite da un dato por día; así entra apenas lo publican)
+    - cron: "27 1,7,13,19 * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: satmar
+  cancel-in-progress: false
+# Temperatura del agua (MUR, 1 km) con los frentes térmicos, y clorofila (VIIRS, mosaico de 3 días). Prueba oculta.
+# Necesita la cuenta gratuita de NASA Earthdata (EARTHDATA_USERNAME y EARTHDATA_PASSWORD, las del viento en el mar).
+jobs:
+  satmar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: satmar/requisitos.txt
+      - run: pip install -r satmar/requisitos.txt
+        timeout-minutes: 3
+      - run: python satmar/satmar.py
+        timeout-minutes: 15
+        env:
+          RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          EARTHDATA_USERNAME: ${{ secrets.EARTHDATA_USERNAME }}
+          EARTHDATA_PASSWORD: ${{ secrets.EARTHDATA_PASSWORD }}

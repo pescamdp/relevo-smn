@@ -1,0 +1,32 @@
+name: Lluvia caída (satélite IMERG)
+on:
+  schedule:
+    # cada hora, a los 47 minutos
+    - cron: "47 * * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: imerg
+  cancel-in-progress: false
+# Lluvia de cada media hora medida por satélites (IMERG Early de la NASA, 0,1°, unas 4 horas de demora). Prueba oculta.
+# Necesita la cuenta de NASA Earthdata y, una vez, autorizar «NASA GESDISC DATA ARCHIVE» en Earthdata.
+jobs:
+  imerg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: imerg/requisitos.txt
+      - run: pip install -r imerg/requisitos.txt
+        timeout-minutes: 3
+      - run: python imerg/imerg.py
+        timeout-minutes: 5
+        env:
+          RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          EARTHDATA_USERNAME: ${{ secrets.EARTHDATA_USERNAME }}
+          EARTHDATA_PASSWORD: ${{ secrets.EARTHDATA_PASSWORD }}
