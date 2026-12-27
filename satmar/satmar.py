@@ -9,6 +9,11 @@ Temperatura del agua y clorofila del Mar Argentino por satélite, para Pesca Mar
 - Clorofila: VIIRS de los satélites NOAA-20, NOAA-21 y Suomi-NPP (OB.DAAC de la NASA, versión casi en tiempo real, 4 km).
   Las nubes la tapan, así que se arma un mosaico de los últimos 3 días: en cada punto, el dato más nuevo que haya.
   Mucha clorofila = agua verde, con plancton; poca = agua azul y clara.
+- Transparencia (27/12): Kd490 de los mismos satélites VIIRS (cuánto se apaga la luz al bajar en el agua: más bajo, más clara),
+  con el mismo mosaico de 3 días. Sirve para decir si el agua está clara o turbia y para saber cuándo la clorofila es confiable
+  (con agua turbia, el satélite confunde la arena en suspensión con plancton).
+- Hora de la pasada (27/12): en la clorofila y la transparencia, para cada zona de 0,25° se busca a qué pasada del satélite
+  pertenece el dato (por los datos de los archivos de cada pasada, el nivel 2, sin bajarlos) y se manda su hora.
 - Hace falta la cuenta gratuita de NASA Earthdata (EARTHDATA_USERNAME y EARTHDATA_PASSWORD, las mismas del viento en el mar).
 - Para cada cosa arma: una imagen para el mapa (PNG en la proyección del mapa), una grilla de 0,05° para consultar el valor
   en cualquier lugar y, en la temperatura, la imagen y la lista de los frentes. Lo manda firmado al worker
@@ -27,6 +32,7 @@ SIN_ENVIO = os.environ.get("SATMAR_SIN_ENVIO") == "1"
 SALIDA = os.environ.get("SATMAR_SALIDA", "salida-satmar")
 LOCAL_T = os.environ.get("SATMAR_TEMP", "")
 LOCAL_C = [x for x in os.environ.get("SATMAR_CHL", "").split(",") if x]
+LOCAL_K = [x for x in os.environ.get("SATMAR_KD", "").split(",") if x]
 UA = {"User-Agent": "PescaMDP-satmar/1.0 (+https://pescamardelplata.app)"}
 
 LAT_S, LAT_N, LON_O, LON_E = -56.0, -30.0, -70.0, -40.0
@@ -37,6 +43,14 @@ T_MIN, T_MAX, T_PASO = 4.0, 28.0, 0.5
 C_LOG_MIN, C_LOG_MAX, C_NIV = math.log10(0.05), math.log10(20.0), 32
 MUR = "MUR-JPL-L4-GLOB-v4.1"
 CHL = [("VIIRSJ1_L3m_CHL_NRT", "NOAA-20"), ("VIIRSJ2_L3m_CHL_NRT", "NOAA-21"), ("VIIRSN_L3m_CHL_NRT", "Suomi-NPP")]
+KD = [("VIIRSJ1_L3m_KD_NRT", "NOAA-20"), ("VIIRSJ2_L3m_KD_NRT", "NOAA-21"), ("VIIRSN_L3m_KD_NRT", "Suomi-NPP")]
+L2 = {"NOAA-20": "VIIRSJ1_L2_OC_NRT", "NOAA-21": "VIIRSJ2_L2_OC_NRT", "Suomi-NPP": "VIIRSN_L2_OC_NRT"}   # las pasadas (solo sus datos)
+K_LOG_MIN, K_LOG_MAX = math.log10(0.02), math.log10(6.0)   # Kd490 en m^-1
+PASO_H = 0.25                    # grados, la grilla de la hora de la pasada
+COLOR = {   # tipo: (variable, mín válido, máx válido, log mín, log máx)
+    "clorofila": ("chlor_a", 0.001, 200.0, C_LOG_MIN, C_LOG_MAX),
+    "transparencia": ("Kd_490", 0.01, 10.0, K_LOG_MIN, K_LOG_MAX),
+}
 
 
 def log(*a):
@@ -66,6 +80,7 @@ def degrade(puntos, n):
 N_T = int(round((T_MAX - T_MIN) / T_PASO)) + 1
 COL_T = degrade([(0, "#2B1B6E"), (0.2, "#2C5CC5"), (0.4, "#27A7D6"), (0.55, "#3CC6A0"), (0.7, "#9BD54A"), (0.85, "#F2D13B"), (1, "#E07B1E")], N_T)
 COL_C = degrade([(0, "#1C2E8C"), (0.3, "#1F78B4"), (0.5, "#1FAE9A"), (0.7, "#7CC84A"), (0.88, "#C9C23A"), (1, "#7A5A1E")], C_NIV)
+COL_K = degrade([(0, "#0B3D91"), (0.3, "#2A7FBF"), (0.5, "#5FB3B0"), (0.7, "#B9B37A"), (0.85, "#9C7A43"), (1, "#5E4426")], C_NIV)   # clara (azul) a turbia (marrón)
 
 
 def png_paleta(idx, colores, alfas=None):
@@ -235,8 +250,9 @@ def procesar_temperatura(ruta, granulo):
             "stats": {"min": round(float(vale.min()), 1), "max": round(float(vale.max()), 1)}}
 
 
-# ---------------------------------------------------------------- clorofila
-def leer_chl(ruta):
+# ---------------------------------------------------------------- clorofila y transparencia (color del agua)
+def leer_color(ruta, tipo):
+    var, vmin, vmax = COLOR[tipo][:3]
     ds = abrir(ruta)
     try:
         lat0 = ds.variables["lat"][:] if "lat" in ds.variables else ds.variables["latitude"][:]
@@ -244,47 +260,127 @@ def leer_chl(ruta):
         j, i, lat, lon = recortar(np.ma.filled(lat0, np.nan), np.ma.filled(lon0, np.nan))
         if not len(j) or not len(i):
             return None
-        c = var_2d(ds, "chlor_a", j, i)
+        c = var_2d(ds, var, j, i)
     finally:
         ds.close()
-    c = np.where((c > 0.001) & (c < 200), c, np.nan)
+    c = np.where((c > vmin) & (c < vmax), c, np.nan)
     if lat[0] < lat[-1]:
         c, lat = c[::-1], lat[::-1]
     return c, lat, lon
 
 
-def procesar_clorofila(archivos):
-    """archivos: [(ruta, fecha, satélite)] del más nuevo al más viejo; en cada punto queda el dato más nuevo"""
-    base = None; fechas = []; sats = set()
-    for ruta, fecha, sat in archivos:
-        r = leer_chl(ruta)
+def dentro(poli, la, lo):
+    """¿el punto está dentro del polígono [(lat, lon), ...]? (ray casting)"""
+    d = False
+    n = len(poli)
+    for k in range(n):
+        a1, o1 = poli[k]; a2, o2 = poli[(k + 1) % n]
+        if (o1 > lo) != (o2 > lo) and la < (a2 - a1) * (lo - o1) / ((o2 - o1) or 1e-12) + a1:
+            d = not d
+    return d
+
+
+def pasadas_de(gran):
+    """[(inicio, fin, forma)] de la lista de pasadas (nivel 2) que devuelve la búsqueda; forma = ("p", polígono) o ("r", caja)"""
+    out = []
+    for g in gran:
+        try:
+            u = g["umm"]; te = u.get("TemporalExtent", {}).get("RangeDateTime", {})
+            t0 = calendar.timegm(time.strptime(te["BeginningDateTime"][:19], "%Y-%m-%dT%H:%M:%S"))
+            t1 = calendar.timegm(time.strptime(te.get("EndingDateTime", te["BeginningDateTime"])[:19], "%Y-%m-%dT%H:%M:%S"))
+            geo = u.get("SpatialExtent", {}).get("HorizontalSpatialDomain", {}).get("Geometry", {})
+            for p in geo.get("GPolygons", []) or []:
+                pts = [(q["Latitude"], q["Longitude"]) for q in p["Boundary"]["Points"]]
+                if len(pts) >= 3:
+                    out.append((t0, t1, ("p", pts)))
+            for r in geo.get("BoundingRectangles", []) or []:
+                out.append((t0, t1, ("r", (r["SouthBoundingCoordinate"], r["WestBoundingCoordinate"], r["NorthBoundingCoordinate"], r["EastBoundingCoordinate"]))))
+        except Exception as e:
+            log("  Pasada sin datos de lugar u hora:", e)
+    return out
+
+
+def hora_en(pasadas, la, lo):
+    """la hora (mitad de la pasada) de la pasada que cubre el punto; si hay más de una, la de polígono antes que la de caja"""
+    mejor = None
+    for t0, t1, (k, f) in pasadas:
+        if k == "p":
+            ok = dentro(f, la, lo)
+        else:
+            s_, w, n_, e = f
+            ok = s_ <= la <= n_ and (w <= lo <= e if w <= e else (lo >= w or lo <= e))
+        if ok and (mejor is None or (mejor[1] == "r" and k == "p")):
+            mejor = ((t0 + t1) // 2, k)
+    return mejor[0] if mejor else 0
+
+
+def grilla_horas(src, blat, blon, archivos, pasadas):
+    """minutos (desde 1970) de la pasada que dio el dato, en celdas de PASO_H grados; 0 = sin dato o sin hora"""
+    nj, ni = int(round((LAT_N - LAT_S) / PASO_H)), int(round((LON_E - LON_O) / PASO_H))
+    out = np.zeros((nj, ni), dtype="<u4")
+    if not pasadas:
+        return out, 0
+    jj = idx_cercano(blat, LAT_N - (np.arange(nj) + 0.5) * PASO_H)
+    ii = idx_cercano(blon, LON_O + (np.arange(ni) + 0.5) * PASO_H)
+    hechas = 0
+    for a, j in enumerate(jj):
+        for b, i in enumerate(ii):
+            k = int(src[j, i])
+            if k < 0:
+                continue
+            fecha, sat = archivos[k][1], archivos[k][2]
+            t = hora_en(pasadas.get((sat, fecha), []), LAT_N - (a + 0.5) * PASO_H, LON_O + (b + 0.5) * PASO_H)
+            if t:
+                out[a, b] = t // 60; hechas += 1
+    return out, hechas
+
+
+def procesar_color(archivos, tipo, pasadas=None):
+    """archivos: [(ruta, fecha, satélite)] del más nuevo al más viejo; en cada punto queda el dato más nuevo (y se anota de cuál)"""
+    lmin, lmax = COLOR[tipo][3], COLOR[tipo][4]
+    base = None; fechas = []; sats = set(); src = None
+    for k, (ruta, fecha, sat) in enumerate(archivos):
+        r = leer_color(ruta, tipo)
         if r is None:
             continue
         c, lat, lon = r
         if base is None:
             base, blat, blon = c.copy(), lat, lon
+            src = np.where(np.isfinite(c), k, -1).astype("int16")
         else:
             if c.shape != base.shape:
                 c = c[np.ix_(idx_cercano(lat, blat), idx_cercano(lon, blon))]
-            base = np.where(np.isfinite(base), base, c)
+            nuevo = ~np.isfinite(base) & np.isfinite(c)
+            base = np.where(nuevo, c, base); src = np.where(nuevo, k, src)
         if np.isfinite(c).any():
             fechas.append(fecha); sats.add(sat)
     if base is None or np.isfinite(base).sum() < 500:
-        raise RuntimeError("casi sin datos de clorofila en la zona (muchas nubes)")
+        raise RuntimeError("casi sin datos de %s en la zona (muchas nubes)" % tipo)
     lg = np.log10(base)
-    niv = np.where(np.isfinite(lg), np.clip(np.round((lg - C_LOG_MIN) / (C_LOG_MAX - C_LOG_MIN) * (C_NIV - 1)), 0, C_NIV - 1) + 1, 0).astype("uint8")
-    img = png_paleta(a_mercator(niv, blat, blon, PASO_C), COL_C)
+    niv = np.where(np.isfinite(lg), np.clip(np.round((lg - lmin) / (lmax - lmin) * (C_NIV - 1)), 0, C_NIV - 1) + 1, 0).astype("uint8")
+    colores = COL_C if tipo == "clorofila" else COL_K
+    img = png_paleta(a_mercator(niv, blat, blon, PASO_C), colores)
     g = a_grilla(lg, blat, blon)
-    gi = np.where(np.isfinite(g), np.clip(np.round((g - C_LOG_MIN) / (C_LOG_MAX - C_LOG_MIN) * 254), 0, 254) + 1, 0)
+    gi = np.where(np.isfinite(g), np.clip(np.round((g - lmin) / (lmax - lmin) * 254), 0, 254) + 1, 0)
     cubre = float(np.isfinite(base).mean())
-    log("Clorofila %s a %s (%s): %.0f %% de la zona con dato, imagen %d KB" % (min(fechas), max(fechas), ", ".join(sorted(sats)), cubre * 100, len(img) // 1024))
+    hs, hechas = grilla_horas(src, blat, blon, archivos, pasadas or {})
+    log("%s %s a %s (%s): %.0f %% de la zona con dato, imagen %d KB, %d zonas con hora de pasada" % (tipo.capitalize(), min(fechas), max(fechas), ", ".join(sorted(sats)), cubre * 100, len(img) // 1024, hechas))
     nj, ni = g.shape
-    return {"tipo": "clorofila", "fecha": max(fechas), "desde": min(fechas), "satelites": sorted(sats), "cubre": round(cubre, 3),
-            "granulo": "|".join(sorted({os.path.basename(a[0]) for a in archivos}))[:900], "fuente": "VIIRS (NASA OB.DAAC)",
-            "b": [LAT_S, LON_O, LAT_N, LON_E], "img": {"paso": PASO_C, "png": base64.b64encode(img).decode("ascii")},
-            "grilla": {"paso": GRILLA, "n": LAT_N, "o": LON_O, "ni": int(ni), "nj": int(nj), "escala": "log",
-                       "log_min": C_LOG_MIN, "log_max": C_LOG_MAX, "datos": b64_u8(gi)},
-            "escala": {"log_min": C_LOG_MIN, "log_max": C_LOG_MAX, "colores": COL_C}}
+    paq = {"tipo": tipo, "fecha": max(fechas), "desde": min(fechas), "satelites": sorted(sats), "cubre": round(cubre, 3),
+           "granulo": "|".join(sorted({os.path.basename(a[0]) for a in archivos}))[:900], "fuente": "VIIRS (NASA OB.DAAC)",
+           "b": [LAT_S, LON_O, LAT_N, LON_E], "img": {"paso": PASO_C, "png": base64.b64encode(img).decode("ascii")},
+           "grilla": {"paso": GRILLA, "n": LAT_N, "o": LON_O, "ni": int(ni), "nj": int(nj), "escala": "log",
+                      "log_min": lmin, "log_max": lmax, "datos": b64_u8(gi)},
+           "escala": {"log_min": lmin, "log_max": lmax, "colores": colores}}
+    if hechas:
+        hj, hi = hs.shape
+        paq["horas"] = {"paso": PASO_H, "n": LAT_N, "o": LON_O, "ni": int(hi), "nj": int(hj), "unidad": "minutos desde 1970",
+                        "datos": base64.b64encode(hs.tobytes()).decode("ascii")}
+    return paq
+
+
+def procesar_clorofila(archivos, pasadas=None):
+    return procesar_color(archivos, "clorofila", pasadas)
 
 
 # ---------------------------------------------------------------- envío
@@ -333,11 +429,13 @@ def fecha_de(nombre):
 
 
 def main():
-    if LOCAL_T or LOCAL_C:
+    if LOCAL_T or LOCAL_C or LOCAL_K:
         if LOCAL_T:
             mandar(procesar_temperatura(LOCAL_T, os.path.basename(LOCAL_T)))
         if LOCAL_C:
-            mandar(procesar_clorofila([(r, fecha_de(os.path.basename(r)) or "?", "prueba") for r in LOCAL_C]))
+            mandar(procesar_color([(r, fecha_de(os.path.basename(r)) or "?", "prueba") for r in LOCAL_C], "clorofila"))
+        if LOCAL_K:
+            mandar(procesar_color([(r, fecha_de(os.path.basename(r)) or "?", "prueba") for r in LOCAL_K], "transparencia"))
         return
     if not SIN_ENVIO and (not SECRET or not WORKER):
         aviso("Faltan RELEVO_SECRET o WORKER_URL.")
@@ -377,43 +475,65 @@ def main():
                     log("La descarga no trajo el archivo (si dice 401, entrá a Earthdata y aceptá el acceso de PO.DAAC).")
     except Exception as e:
         log("Temperatura: no pude completarla -", e)
-    # 2) clorofila: mosaico de los últimos 3 días, de todos los satélites que haya
-    try:
-        archivos = []
-        for corto, sat in CHL:
-            try:
-                res = earthaccess.search_data(short_name=corto, temporal=((ahora - datetime.timedelta(days=3)).strftime("%Y-%m-%d"), ahora.strftime("%Y-%m-%dT%H:%M:%SZ")),
-                                              granule_name="*DAY*chlor_a.4km*", count=10)
-            except Exception as e:
-                log("No pude buscar", corto, "-", e)
-                continue
-            for g in res:
-                gid = g["umm"]["GranuleUR"]
-                if ".DAY." in gid and "4km" in gid:
-                    archivos.append((fecha_de(gid) or "", sat, g, gid))
-            log(corto, ":", len(res), "días")
-        archivos.sort(key=lambda x: x[0], reverse=True)
-        clave = "|".join(sorted(os.path.basename(a[3]) for a in archivos))[:900]
-        if not archivos:
-            log("No encontré clorofila nueva.")
-        elif (tiene.get("clorofila") or {}).get("granulo") == clave:
-            log("La clorofila ya está al día en el worker.")
-        else:
-            locales = []
-            for fecha, sat, g, gid in archivos[:9]:
-                try:
-                    rr = [str(x) for x in earthaccess.download([g], local_path=tmp) if str(x).endswith(".nc")]
-                    if rr:
-                        locales.append((rr[0], fecha, sat))
-                except Exception as e:
-                    log("  No pude bajar", gid, "-", e)
-            if locales:
-                paq = procesar_clorofila(locales)
-                paq["granulo"] = clave
-                mandar(paq)
-    except Exception as e:
-        log("Clorofila: no pude completarla -", e)
+    # 2) clorofila y transparencia: mosaico de los últimos 3 días, de todos los satélites que haya, con la hora de cada pasada
+    pasadas = {}
 
+    def pasadas_para(sat, fecha):
+        k = (sat, fecha)
+        if k not in pasadas:
+            try:
+                g = earthaccess.search_data(short_name=L2[sat], temporal=(fecha + "T00:00:00Z", fecha + "T23:59:59Z"),
+                                            bounding_box=caja, count=200)
+                pasadas[k] = pasadas_de(g)
+                log("  Pasadas de %s del %s sobre la zona: %d" % (sat, fecha, len(pasadas[k])))
+            except Exception as e:
+                log("  No pude buscar las pasadas de", sat, fecha, "-", e)
+                pasadas[k] = []
+        return pasadas[k]
+
+    for tipo, lista, patron, marca in (("clorofila", CHL, "*DAY*chlor_a.4km*", "chlor_a"), ("transparencia", KD, "*DAY*Kd_490.4km*", "Kd_490")):
+        try:
+            archivos = []
+            for corto, sat in lista:
+                try:
+                    res = earthaccess.search_data(short_name=corto, temporal=((ahora - datetime.timedelta(days=3)).strftime("%Y-%m-%d"), ahora.strftime("%Y-%m-%dT%H:%M:%SZ")),
+                                                  granule_name=patron, count=10)
+                except Exception as e:
+                    log("No pude buscar", corto, "-", e)
+                    continue
+                for g in res:
+                    gid = g["umm"]["GranuleUR"]
+                    if ".DAY." in gid and "4km" in gid and marca in gid:
+                        archivos.append((fecha_de(gid) or "", sat, g, gid))
+                log(corto, ":", len(res), "días")
+            archivos.sort(key=lambda x: x[0], reverse=True)
+            clave = "|".join(sorted(os.path.basename(a[3]) for a in archivos))[:900]
+            if not archivos:
+                log("No encontré %s nueva." % tipo)
+            elif (tiene.get(tipo) or {}).get("granulo") == clave and (tiene.get(tipo) or {}).get("horas"):
+                log("La %s ya está al día en el worker." % tipo)
+            else:
+                locales = []
+                for fecha, sat, g, gid in archivos[:9]:
+                    try:
+                        rr = [str(x) for x in earthaccess.download([g], local_path=tmp) if str(x).endswith(".nc")]
+                        if rr:
+                            locales.append((rr[0], fecha, sat))
+                    except Exception as e:
+                        log("  No pude bajar", gid, "-", e)
+                if locales:
+                    for _, fecha, sat in locales:
+                        pasadas_para(sat, fecha)
+                    paq = procesar_color(locales, tipo, pasadas)
+                    paq["granulo"] = clave
+                    mandar(paq)
+                    for r, _, _ in locales:
+                        try:
+                            os.remove(r)
+                        except Exception:
+                            pass
+        except Exception as e:
+            log("%s: no pude completarla - %s" % (tipo.capitalize(), e))
 
 if __name__ == "__main__":
     main()
