@@ -421,8 +421,16 @@ def rellenar(val, pasadas=2):
     return val
 
 
+# 27/12: el archivo del Rain Rate Enterprise de NOAA no explica sus valores de calidad (DQF sin flag_meanings). Según el
+# documento técnico del algoritmo (ATBD Enterprise Rainfall Rate) son bits: 1 = dato malo; 2 = visto con más de 70° de
+# inclinación o a más de 60° de latitud; 64 = esa zona no tenía coeficientes de calibración propios (el valor sale igual,
+# calibrado con los de otra). Aceptar solo el 0 sacaba el 70 % de la lluvia, y el control contra las estaciones dio 0 aciertos
+# en 821 lecturas (con una tormenta fuerte encima de Asunción). Se acepta también el 64; se cambia con LLUVIA_DQF_OK.
+DQF_OK = {int(x) for x in os.environ.get("LLUVIA_DQF_OK", "0,64").split(",") if x.strip().lstrip("-").isdigit()} or {0}
+
+
 def calidad_ok(dqf):
-    """Valores de calidad aceptables según flag_meanings (si no dice nada, solo el 0)."""
+    """Valores de calidad aceptables según flag_meanings (si no dice nada, los de DQF_OK)."""
     at = dqf.attrs
     vals, sig = at.get("flag_values"), texto(at.get("flag_meanings")).split()
     if vals is not None and sig and len(np.asarray(vals).ravel()) == len(sig):
@@ -430,7 +438,7 @@ def calidad_ok(dqf):
               if re.search(r"good|degraded|ok\b", s, re.I) and not re.search(r"invalid|space|bad|no_?value|missing|fill", s, re.I)]
         if ok:
             return set(ok), " ".join(sig)
-    return {0}, " ".join(sig)
+    return set(DQF_OK), " ".join(sig)
 
 
 def a_mm_h(a, unidades):
@@ -487,6 +495,11 @@ def procesar(b, nombre, LAT, LON, primera):
             if primera:
                 vals, cuenta = np.unique(q, return_counts=True)
                 log("Calidad «%s» (%s): %s" % (kq, atributos(V[kq])[:300], ", ".join("%s: %d%%" % (v, round(c * 100 / q.size)) for v, c in zip(vals.tolist()[:12], cuenta.tolist()[:12]))))
+                # 27/12: cuánta de la lluvia trae cada valor de calidad (para ver qué se descarta)
+                ql = q[con_lluvia]
+                if ql.size:
+                    v2, c2 = np.unique(ql, return_counts=True)
+                    log("Lluvia según la calidad: %s" % ", ".join("%s: %d%%" % (v, round(c * 100 / ql.size)) for v, c in zip(v2.tolist()[:12], c2.tolist()[:12])))
         if M["modo"] == "tomar":
             val = np.full(LAT.shape, np.nan, dtype="float32")
             val[ok] = rec[fil[ok] - r0, col[ok] - c0]
