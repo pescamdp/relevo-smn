@@ -1,0 +1,25 @@
+SATÉLITES DE LA NASA — temperatura del agua, frentes térmicos, clorofila y lluvia caída
+
+Usan la misma cuenta de NASA Earthdata del viento en el mar (los secretos EARTHDATA_USERNAME y EARTHDATA_PASSWORD de
+relevo-smn ya están cargados: no hay que agregar nada). Se ven en Administración → 🌡️ Agua del mar y → 🌧️ Lluvia satelital.
+Son una prueba: no cambian nada de lo que ve la gente.
+
+1) Subí estos archivos a relevo-smn, respetando las carpetas:
+     satmar/satmar.py                 temperatura del agua (MUR) con frentes térmicos, y clorofila (VIIRS)
+     satmar/requisitos.txt
+     .github/workflows/satmar.yml     corre cada 6 horas
+     imerg/imerg.py                   lluvia caída (IMERG Early)
+     imerg/requisitos.txt
+     .github/workflows/imerg.yml      corre cada hora
+
+2) Una sola vez, para la lluvia caída: entrá a https://urs.earthdata.nasa.gov con tu cuenta →
+   Applications → Authorized Apps → «Approve More Applications», buscá «NASA GESDISC DATA ARCHIVE» y tocá «Approve».
+   (Sin esto, la descarga de la lluvia da error 401. La temperatura y la clorofila no lo necesitan.)
+
+3) Desplegá el worker del pizarrón (worker-pizarron-api.js) y subí el sitio.
+
+4) Probalo: Actions → «Temperatura del agua y clorofila (satélite)» → Run workflow, y lo mismo con
+   «Lluvia caída (satélite IMERG)». En el registro tiene que decir "Worker: 200".
+   La temperatura baja un archivo grande (del mundo entero): la corrida puede tardar unos minutos.
+
+Datos: MUR (GHRSST, NASA/JPL, PO.DAAC), VIIRS (NASA OB.DAAC) e IMERG (NASA GPM, GES DISC). Uso libre citando la fuente.
