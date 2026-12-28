@@ -1,0 +1,30 @@
+name: Corrientes del mar (Copernicus)
+on:
+  schedule:
+    # 2 veces por día (01:41 y 13:41 de la Argentina). Copernicus renueva el pronóstico de corrientes una vez por día;
+    # la segunda corrida sirve de respaldo y para que la primera hora quede cerca de la hora actual.
+    - cron: "41 4,16 * * *"
+  push:
+    paths:
+      - "modelos/corrientes.py"
+      - ".github/workflows/corrientes.yml"
+  workflow_dispatch: {}
+concurrency:
+  group: corrientes
+  cancel-in-progress: false
+jobs:
+  corrientes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install numpy copernicusmarine
+      - run: python modelos/corrientes.py
+        env:
+          RELEVO_SECRET: ${{ secrets.RELEVO_SECRET }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          COPERNICUSMARINE_SERVICE_USERNAME: ${{ secrets.COPERNICUSMARINE_SERVICE_USERNAME }}
+          COPERNICUSMARINE_SERVICE_PASSWORD: ${{ secrets.COPERNICUSMARINE_SERVICE_PASSWORD }}
